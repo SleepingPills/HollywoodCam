@@ -3,10 +3,10 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
-using EFT;
 using HollywoodCam.Patches;
 using SPTushonka.Reflection.Patching;
 using UnityEngine;
+using Logger = BepInEx.Logging.Logger;
 
 namespace HollywoodCam;
 
@@ -48,7 +48,7 @@ public enum AdsModeEnum
 [SuppressMessage("ReSharper", "MemberCanBePrivate.Global")]
 public class Plugin : BasePlugin
 {
-    public const string HollywoodCamVersion = "1.4.0";
+    public const string HollywoodCamVersion = "1.5.0";
 
     internal static ManualLogSource LogSource;
 
@@ -110,7 +110,7 @@ public class Plugin : BasePlugin
     private static ConfigEntry<bool> _loggingEnabled;
 
     // For log lines that would otherwise fire per player or bot
-    public static bool LoggingEnabled => _loggingEnabled != null && _loggingEnabled.Value;
+    public static bool LoggingEnabled => _loggingEnabled is { Value: true };
 
     // The slowest Cam Movement Speed the solver applies. The setting goes down to 0, which divided into the smoothing times
     // gave an infinite smoothing time and froze the camera offset where it was; 0.1 is a 2 s ease, as slow as is still usable.
@@ -183,7 +183,7 @@ public class Plugin : BasePlugin
         else
         {
             Log.LogInfo("Logging disabled");
-            BepInEx.Logging.Logger.Sources.Remove(LogSource);
+            Logger.Sources.Remove(LogSource);
         }
     }
 
