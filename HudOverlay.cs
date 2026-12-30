@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 
 namespace HollywoodCam;
@@ -11,6 +12,13 @@ public class HudOverlay : MonoBehaviour
 {
     public ThirdPersonView View;
 
+    // Unity hands out the same event object every time: kept so its wrapper is not made again for every GUI event
+    private Event _event;
+
+    public HudOverlay(IntPtr pointer) : base(pointer)
+    {
+    }
+
     public void Awake()
     {
         // Only GUI.* calls are made, never GUILayout, so the layout event is pure overhead
@@ -20,7 +28,8 @@ public class HudOverlay : MonoBehaviour
     public void OnGUI()
     {
         // Labels and textures only show in the repaint pass; the other events would repeat the crosshair's cast for nothing
-        if (Event.current.type != EventType.Repaint)
+        _event = Event.current;
+        if (_event.type != EventType.Repaint)
             return;
 
         // Unity null: the view is destroyed immediately on death and dispose, this component only at the end of that frame

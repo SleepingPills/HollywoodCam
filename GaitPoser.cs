@@ -8,10 +8,12 @@ namespace HollywoodCam;
 ///     Puts GaitWeight on the local player's skeleton: reads the feet and movement, moves Spine1 (dip, sway, sag) and
 ///     rotates the neck (head lag), and puts both bones back before the next animator pass.
 ///
-///     Applied right after Player.FBBIKUpdate on VisualPass's full path (see Patches/Camera.cs): after the full body
-///     IK and grounder have run, so they neither undo nor reshape it, and before the hands object is placed at the
-///     ribcage, so the weapon, shoulders and arm IK targets follow the chest. Only the spine from Spine1 up moves; the
-///     pelvis and legs are left alone because the grounder would not keep the feet on the ground under a lowered pelvis.
+///     Applied right after Player.FBBIKUpdate on VisualPass's full path (see Patches/Camera.cs): before the hands object
+///     is placed at the ribcage, so the weapon, shoulders and arm IK targets follow the chest. FBBIKUpdate only queues the
+///     full body IK, with the pose from before this; it is solved at the end of the player's LateUpdate and added to the
+///     local positions of the body bone and the upper arms, so it neither undoes nor reshapes what is written here. Only
+///     the spine from Spine1 up moves; the pelvis and legs are left alone because nothing would keep the feet on the ground
+///     under a lowered pelvis.
 ///
 ///     Each touched bone's local pose is cached right before it is written and written back in ThirdPersonView.Update,
 ///     which runs before the animator (body update mode Auto, Update queue). A bone the clips do not key would otherwise
@@ -35,6 +37,16 @@ public class GaitPoser
     private readonly Action<float, float> _onGrounded;
     private MovementContext _groundedSource;
     private float _pendingFall;
+
+    // The bones read, looked up again only for another player or when one is missing (see ResolveBones)
+    private Player _bonesOf;
+    private Transform _spineBone;
+    private Transform _neckBone;
+    private Transform _bodyBone;
+    private Transform _leftFoot;
+    private Transform _rightFoot;
+    // Kept so the state's wrapper is not made again every frame; read from the movement context each time
+    private BaseMovementState _state;
 
     private float _master;
     private float _intensity;
@@ -148,17 +160,17 @@ public class GaitPoser
             return;
         }
 
-        var bones = player.PlayerBones;
-        var spine = bones != null ? bones.Spine1 : null;
-        var neck = bones != null ? bones.Neck : null;
-        var body = bones != null ? bones.BodyTransform?.Original : null;
+        ResolveBones(player);
+        var spine = _spineBone;
+        var neck = _neckBone;
+        var body = _bodyBone;
         if (spine == null || neck == null || body == null)
         {
             Hold(movementContext, "Missing bones");
             return;
         }
 
-        var hasFeet = TryGetFeet(player, out var leftFoot, out var rightFoot);
+        var hasFeet = _leftFoot != null && _rightFoot != null;
         if (fadeReason == null && !hasFeet)
             fadeReason = "Missing feet";
 
@@ -169,8 +181,8 @@ public class GaitPoser
         var heightDifference = 0f;
         if (hasFeet)
         {
-            var leftPosition = leftFoot.position;
-            var rightPosition = rightFoot.position;
+            var leftPosition = _leftFoot.position;
+            var rightPosition = _rightFoot.position;
             // A distance, so the body's yaw frame does not change it
             var dx = rightPosition.x - leftPosition.x;
             var dz = rightPosition.z - leftPosition.z;
@@ -180,8 +192,8 @@ public class GaitPoser
 
         FootSeparation = separation;
 
-        var state = movementContext.CurrentState;
-        var stateName = state != null ? state.Name : EPlayerState.None;
+        _state = movementContext.CurrentState;
+        var stateName = _state != null ? _state.Name : EPlayerState.None;
         Airborne = !movementContext.IsGrounded || stateName == EPlayerState.Jump || stateName == EPlayerState.FallDown;
 
         // In the air or with nothing to measure, the stride targets go to rest and the springs settle on their own,
@@ -224,19 +236,23 @@ public class GaitPoser
         neck.rotation = Quaternion.AngleAxis(_gait.Head * weight, right) * neck.rotation;
     }
 
-    private static bool TryGetFeet(Player player, out Transform leftFoot, out Transform rightFoot)
+    private void ResolveBones(Player player)
     {
-        leftFoot = rightFoot = null;
+        if (_bonesOf == player && _spineBone != null && _neckBone != null && _bodyBone != null && _leftFoot != null && _rightFoot != null)
+            return;
+
+        _bonesOf = player;
+
+        var bones = player.PlayerBones;
+        _spineBone = bones != null ? bones.Spine1 : null;
+        _neckBone = bones != null ? bones.Neck : null;
+        _bodyBone = bones != null ? bones.BodyTransform?.Original : null;
 
         var grounder = player.Grounder;
         var ik = grounder != null ? grounder.ik : null;
         var references = ik != null ? ik.references : null;
-        if (references == null)
-            return false;
-
-        leftFoot = references.leftFoot;
-        rightFoot = references.rightFoot;
-        return leftFoot != null && rightFoot != null;
+        _leftFoot = references != null ? references.leftFoot : null;
+        _rightFoot = references != null ? references.rightFoot : null;
     }
 
     private void Subscribe(MovementContext movementContext)

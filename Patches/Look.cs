@@ -1,8 +1,8 @@
 using System.Reflection;
-using Comfort.Common;
 using EFT;
 using EFT.InputSystem;
-using SPT.Reflection.Patching;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace HollywoodCam.Patches;
@@ -16,8 +16,7 @@ namespace HollywoodCam.Patches;
  *
  * Free look orbit: while the game's free look key is held the mouse feeds the look axes instead of the turn axes, and
  * TranslateAxes hands those to Player.Look (the head). The same values orbit the camera (ThirdPersonView.OnFreeLookInput).
- * Releasing the key sends ECommand.ResetLookDirection, which ends up in Player.ResetLookDirection; that is where the
- * orbit is let go to return.
+ * Releasing the key sends ECommand.ResetLookDirection to TranslateCommand; that is where the orbit is let go to return.
  */
 public static class LookInput
 {
@@ -41,10 +40,10 @@ public class MoveInputTranslatorTranslateAxesPatch : ModulePatch
 
     [PatchPrefix]
     // ReSharper disable once InconsistentNaming
-    public static void Prefix(MoveInputTranslator __instance, ref float[] axes)
+    public static void Prefix(MoveInputTranslator __instance, ref Il2CppStructArray<float> axes)
     {
-        var view = Singleton<ThirdPersonView>.Instance;
-        LookInput.LocalDispatch = view != null && __instance._controller == view.localPlayer;
+        var view = ThirdPersonView.Instance;
+        LookInput.LocalDispatch = view != null && LocalPlayer.Is(__instance._controller);
 
         if (!LookInput.LocalDispatch || axes == null || axes.Length <= (int)EAxis.LookY)
             return;
@@ -64,19 +63,24 @@ public class MoveInputTranslatorTranslateAxesPatch : ModulePatch
     }
 }
 
-public class PlayerResetLookDirectionPatch : ModulePatch
+// The command rather than Player.ResetLookDirection it stands for: that one is compiled into its callers, so a patch on it
+// never runs. Its other callers (the narrate and cutscene screens closing) are therefore not seen here.
+public class MoveInputTranslatorTranslateCommandPatch : ModulePatch
 {
     protected override MethodBase GetTargetMethod()
     {
-        return typeof(Player).GetMethod(nameof(Player.ResetLookDirection));
+        return typeof(MoveInputTranslator).GetMethod(nameof(MoveInputTranslator.TranslateCommand));
     }
 
     [PatchPostfix]
     // ReSharper disable once InconsistentNaming
-    public static void Postfix(Player __instance)
+    public static void Postfix(MoveInputTranslator __instance, ECommand command)
     {
-        var view = Singleton<ThirdPersonView>.Instance;
-        if (view == null || __instance != view.localPlayer)
+        if (command != ECommand.ResetLookDirection)
+            return;
+
+        var view = ThirdPersonView.Instance;
+        if (view == null || !LocalPlayer.Is(__instance._controller))
             return;
 
         view.OnFreeLookReset();
@@ -92,14 +96,14 @@ public class PlayerRotatePatch : ModulePatch
 
     [PatchPrefix]
     // ReSharper disable InconsistentNaming
-    public static void Prefix(Player __instance, ref Vector2 deltaRotation, ref bool ignoreClamp, float ____lastMovement)
+    public static void Prefix(Player __instance, ref Vector2 deltaRotation, ref bool ignoreClamp)
     {
         // Runs for every bot every frame, the static flag keeps the common case to a single branch
         if (!LookInput.LocalDispatch)
             return;
 
-        var view = Singleton<ThirdPersonView>.Instance;
-        if (view == null || __instance != view.localPlayer || !view.IsCapturingLook)
+        var view = ThirdPersonView.Instance;
+        if (view == null || !LocalPlayer.Is(__instance) || !view.IsCapturingLook)
             return;
 
         if (!view.OnLookInput(deltaRotation, out var aimDelta, out var hadInput))
@@ -112,12 +116,12 @@ public class PlayerRotatePatch : ModulePatch
 
         // Rotate stamps _lastMovement for any non-zero delta, and with convergence there is a small correction almost
         // every frame. That stamp feeds MovementIdlingTime (the weapon idle animation), so undo it unless the mouse moved.
-        LookInput.RestoreLastMovement = hadInput ? float.NaN : ____lastMovement;
+        LookInput.RestoreLastMovement = hadInput ? float.NaN : __instance._lastMovement;
     }
 
     [PatchPostfix]
     // ReSharper disable once InconsistentNaming
-    public static void Postfix(Player __instance, ref float ____lastMovement)
+    public static void Postfix(Player __instance)
     {
         if (!LookInput.Substituted)
             return;
@@ -126,12 +130,12 @@ public class PlayerRotatePatch : ModulePatch
 
         if (!float.IsNaN(LookInput.RestoreLastMovement))
         {
-            ____lastMovement = LookInput.RestoreLastMovement;
+            __instance._lastMovement = LookInput.RestoreLastMovement;
             LookInput.RestoreLastMovement = float.NaN;
         }
 
-        var view = Singleton<ThirdPersonView>.Instance;
-        if (view == null || __instance != view.localPlayer)
+        var view = ThirdPersonView.Instance;
+        if (view == null || !LocalPlayer.Is(__instance))
             return;
 
         view.OnLookApplied();

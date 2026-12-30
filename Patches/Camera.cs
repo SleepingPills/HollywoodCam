@@ -1,10 +1,10 @@
-﻿using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using Comfort.Common;
 using EFT;
 using EFT.Animations;
 using EFT.CameraControl;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 namespace HollywoodCam.Patches;
 
@@ -28,12 +28,16 @@ public static class PlayerPoVFuckery
  * MouseLook call that places the hands object at the ribcage. Only the full path calls FBBIKUpdate, immediately before
  * that MouseLook, so the end of a FBBIKUpdate inside the local player's VisualPass is exactly that point.
  *
+ * FBBIKUpdate only registers the full body IK. The game solves it in a batch at the end of the player's LateUpdate, and what
+ * it writes then are offsets added to local positions, so the gait's pose stays under them.
+ *
  * Hooked on FBBIKUpdate rather than MouseLook because MouseLook is virtual and Fika's FikaPlayer (the local player's class
  * when Fika is installed) overrides it without calling the base, so a patch on Player.MouseLook never runs there.
  */
 public static class LocalVisualPass
 {
-    // The local player's VisualPass is running. Separate from OverridePoV, which is skipped while mounted.
+    // The local player's VisualPass is running. Separate from OverridePoV, which is skipped while mounted. The arm IK the
+    // pass queues is solved after it, with this already off again.
     public static bool Running;
 }
 
@@ -48,7 +52,7 @@ public class PlayerPointOfViewPrefixPatch : ModulePatch
     [SuppressMessage("ReSharper", "InconsistentNaming")]
     public static bool Prefix(Player __instance, ref EPointOfView __result)
     {
-        if (!PlayerPoVFuckery.OverridePoV || __instance != Singleton<GameWorld>.Instance.MainPlayer) return true;
+        if (!PlayerPoVFuckery.OverridePoV || !LocalPlayer.Is(__instance)) return true;
 
         __result = EPointOfView.FirstPerson;
         return false;
@@ -66,24 +70,22 @@ public class PlayerVisualPassPatch : ModulePatch
     // ReSharper disable once InconsistentNaming
     public static void Prefix(Player __instance)
     {
-        var localPlayer = Singleton<GameWorld>.Instance.MainPlayer;
-
-        if (__instance != localPlayer)
+        if (!LocalPlayer.Is(__instance))
             return;
 
         LocalVisualPass.Running = true;
 
-        if (localPlayer.ProceduralWeaponAnimation.IsMountedState)
+        if (__instance.ProceduralWeaponAnimation.IsMountedState)
             return;
 
         PlayerPoVFuckery.OverridePoV = true;
     }
 
     [PatchFinalizer]
-    // ReSharper disable once InconsistentNaming
-    public static void Finalizer(Player __instance)
+    public static void Finalizer()
     {
-        if (__instance != Singleton<GameWorld>.Instance.MainPlayer)
+        // Set by the prefix for the local player only, and passes do not nest
+        if (!LocalVisualPass.Running)
             return;
 
         PlayerPoVFuckery.OverridePoV = false;
@@ -103,10 +105,10 @@ public class PlayerFBBIKUpdatePostfixPatch : ModulePatch
     public static void Postfix(Player __instance)
     {
         // The static first: this runs for every player and bot
-        if (!LocalVisualPass.Running || __instance != Singleton<GameWorld>.Instance.MainPlayer)
+        if (!LocalVisualPass.Running || !LocalPlayer.Is(__instance))
             return;
 
-        var view = Singleton<ThirdPersonView>.Instance;
+        var view = ThirdPersonView.Instance;
         if (view != null)
             view.OnBodyIkSolved();
     }
@@ -123,10 +125,9 @@ public class PlayerCameraControllerLateUpdatePrefixPatch : ModulePatch
     // ReSharper disable once InconsistentNaming
     public static void Prefix(PlayerCameraController __instance)
     {
-        var localPlayer = Singleton<GameWorld>.Instance.MainPlayer;
-        var tpvInstance = Singleton<ThirdPersonView>.Instance;
+        var tpvInstance = ThirdPersonView.Instance;
         
-        if(__instance.Player != localPlayer || tpvInstance == null)
+        if(tpvInstance == null || !LocalPlayer.Is(__instance.Player))
             return;
         
         tpvInstance.UpdateCamera();
@@ -144,7 +145,8 @@ public class ProceduralWeaponAnimationSetStrategyPrefixPatch : ModulePatch
     [SuppressMessage("ReSharper", "InconsistentNaming")]
     public static void Prefix(ProceduralWeaponAnimation __instance, ref IProceduralAnimationStrategy strategy)
     {
-        var localPlayer = Singleton<GameWorld>.Instance.MainPlayer;
+        // Not LocalPlayer: that is only set while the view exists, and a strategy set before or after counts too
+        var localPlayer = Singleton<GameWorld>.Instance?.MainPlayer;
 
         if (localPlayer == null || __instance != localPlayer.ProceduralWeaponAnimation)
             return;

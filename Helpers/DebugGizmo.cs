@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using EFT;
 using UnityEngine;
+using IntPtr = System.IntPtr;
 
 namespace HollywoodCam.Helpers;
 
@@ -234,7 +235,16 @@ public static class DebugGizmos
 
     internal class TempCoroutine : MonoBehaviour
     {
-        internal class TempCoroutineRunner : MonoBehaviour;
+        public TempCoroutine(IntPtr pointer) : base(pointer)
+        {
+        }
+
+        internal class TempCoroutineRunner : MonoBehaviour
+        {
+            public TempCoroutineRunner(IntPtr pointer) : base(pointer)
+            {
+            }
+        }
 
         public static void DestroyAfterDelay(GameObject obj, float delay)
         {

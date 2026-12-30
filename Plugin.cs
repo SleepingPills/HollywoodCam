@@ -1,8 +1,11 @@
-﻿using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.CodeAnalysis;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using EFT;
 using HollywoodCam.Patches;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace HollywoodCam;
@@ -40,13 +43,14 @@ public enum AdsModeEnum
 }
 
 [BepInPlugin("com.janky.hollywoodcam", "Janky-HollywoodCam", HollywoodCamVersion)]
+[BepInDependency("com.sptushonka.core")]
 [SuppressMessage("ReSharper", "HeapView.ObjectAllocation.Evident")]
 [SuppressMessage("ReSharper", "MemberCanBePrivate.Global")]
-public class Plugin : BaseUnityPlugin
+public class Plugin : BasePlugin
 {
-    public const string HollywoodCamVersion = "1.3.0";
+    public const string HollywoodCamVersion = "1.4.0";
 
-    public static ManualLogSource Log;
+    internal static ManualLogSource LogSource;
 
     public static ConfigEntry<PointOfViewEnum> PointOfViewDefault;
     public static ConfigEntry<KeyCode> ThirdPersonToggleKey;
@@ -115,9 +119,9 @@ public class Plugin : BaseUnityPlugin
     // Cam Movement Speed as the smoothing times are divided by it
     public static float CameraMoveSpeedScale => Mathf.Max(MinCameraMoveSpeed, CameraMoveSpeed.Value);
 
-    private void Awake()
+    public override void Load()
     {
-        Log = Logger;
+        LogSource = Log;
 
         SetupConfig();
 
@@ -137,12 +141,12 @@ public class Plugin : BaseUnityPlugin
         new ProceduralWeaponAnimationSetStrategyPrefixPatch().Enable();
         new PlayerFBBIKUpdatePostfixPatch().Enable();
         new ProceduralWeaponAnimationShootPostfixPatch().Enable();
-        new PlayerIkProcessPrefixPatch().Enable();
+        new PlayerEnqueueLocalSceneIkPlayerPrefixPatch().Enable();
 
         // Look
         new MoveInputTranslatorTranslateAxesPatch().Enable();
         new PlayerRotatePatch().Enable();
-        new PlayerResetLookDirectionPatch().Enable();
+        new MoveInputTranslatorTranslateCommandPatch().Enable();
 
         // Movement
         new SideStepPlayerStateEnterPrefixPatch().Enable();
@@ -150,8 +154,9 @@ public class Plugin : BaseUnityPlugin
         new MovePlayerStateConvertDirectionFromLocalToGlobalPrefixPatch().Enable();
 
         // Player
-        new PlayerConstructorPostfixPatch().Enable();
-        new PlayerShotReactionsPostfixPatch().Enable();
+        new PlayerInitVisualsPostfixPatch().Enable();
+        new PlayerShotReactionsPatch().Enable();
+        new PlayerFBBIKUpdatePrefixPatch().Enable();
 
         // Lean
         new PlayerOnLeanPostfixPatch().Enable();
@@ -166,6 +171,11 @@ public class Plugin : BaseUnityPlugin
         new GameWorldFindInteractablePrefixPatch().Enable();
         new PlayerInteractionRayPrefixPatch().Enable();
 
+        ModulePatch.Summarise("HollywoodCam");
+
+        // Ahead of the branch below, which silences this log source
+        LogSource.LogInfo("HollywoodCam loaded");
+
         if (_loggingEnabled.Value)
         {
             Log.LogInfo("Logging enabled");
@@ -173,7 +183,7 @@ public class Plugin : BaseUnityPlugin
         else
         {
             Log.LogInfo("Logging disabled");
-            BepInEx.Logging.Logger.Sources.Remove(Log);
+            BepInEx.Logging.Logger.Sources.Remove(LogSource);
         }
     }
 
@@ -447,23 +457,11 @@ public class Plugin : BaseUnityPlugin
         ));
         InteractionRange = Config.Bind(headerMisc, "3rd Person Interaction Range (RESTART)", 3.5f, new ConfigDescription(
             "How far away (in meters) you can interact with objects like doors or adult toy vending machines. This is measured from the camera " +
-            "position, not the player position. If the camera is 2m behind the player, you need at least 3m to get reasonable interaction experience.",
+            "position, not the player position. If the camera is 2m behind the player, you need at least 3m to get reasonable interaction experience. " +
+            "Applies immediately, no restart needed, and does not depend on interaction distances set by the game or other mods.",
             new AcceptableValueRange<float>(0f, 25f),
             tags: new ConfigurationManagerAttributes { Order = 1 }
         ));
-        InteractionRange.SettingChanged += (_, _) =>
-        {
-            EFTHardSettings.Instance.LOOT_RAYCAST_DISTANCE = InteractionRange.Value;
-            EFTHardSettings.Instance.DOOR_RAYCAST_DISTANCE = InteractionRange.Value;
-            EFTHardSettings.Instance.PLAYER_RAYCAST_DISTANCE = InteractionRange.Value;
-        };
-
-        EFTHardSettings.Instance.LOOT_RAYCAST_DISTANCE = InteractionRange.Value;
-        EFTHardSettings.Instance.DOOR_RAYCAST_DISTANCE = InteractionRange.Value;
-        EFTHardSettings.Instance.PLAYER_RAYCAST_DISTANCE = InteractionRange.Value;
-
-        // Note: this is the overlap threshold where ADSing is prevented. Default is 0.
-        EFTHardSettings.Instance.STOP_AIMING_AT = 100f;
 
         DebugUIEnabled = Config.Bind(headerDebug, "Enable Debug UI", false, new ConfigDescription(
             "Enables the debug UI for diagnosing common issues.",
@@ -473,5 +471,17 @@ public class Plugin : BaseUnityPlugin
             "Duh. Requires restarting the game to take effect.",
             tags: new ConfigurationManagerAttributes { Order = 1 }
         ));
+    }
+
+    /// <summary>
+    ///     The game loads its hard settings after the plugins, and again for every game world before it starts, so the
+    ///     overrides go in when a game world has started (GameWorldStartedPostfixPatch) instead of in Load.
+    /// </summary>
+    internal static void ApplyHardSettings()
+    {
+        var settings = EFTHardSettings.Instance;
+
+        // Note: this is the overlap threshold where ADSing is prevented. Default is 0.
+        settings.STOP_AIMING_AT = 100f;
     }
 }

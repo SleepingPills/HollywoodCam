@@ -1,7 +1,6 @@
-﻿using System.Reflection;
-using Comfort.Common;
+using System.Reflection;
 using EFT;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 // ReSharper disable InconsistentNaming
 
@@ -25,7 +24,7 @@ public class BattleUIOnShowFireModePatch : ModulePatch
     [PatchPrefix]
     public static void Prefix(Player.FirearmController.Idling __instance)
     {
-        if (__instance.Player != Singleton<GameWorld>.Instance.MainPlayer)
+        if (!LocalPlayer.Is(__instance.Player))
             return;
         
         PlayerPoVFuckery.OverridePoV = true;
@@ -34,7 +33,7 @@ public class BattleUIOnShowFireModePatch : ModulePatch
     [PatchFinalizer]
     public static void Finalizer(Player.FirearmController.Idling __instance)
     {
-        if (__instance.Player != Singleton<GameWorld>.Instance.MainPlayer)
+        if (!LocalPlayer.Is(__instance.Player))
             return;
         
         PlayerPoVFuckery.OverridePoV = false;
@@ -51,7 +50,7 @@ public class BattleUIOnShowAmmoPatch : ModulePatch
     [PatchPrefix]
     public static void Prefix(Player.FirearmController.Idling __instance)
     {
-        if (__instance.Player != Singleton<GameWorld>.Instance.MainPlayer)
+        if (!LocalPlayer.Is(__instance.Player))
             return;
         
         PlayerPoVFuckery.OverridePoV = true;
@@ -60,7 +59,7 @@ public class BattleUIOnShowAmmoPatch : ModulePatch
     [PatchFinalizer]
     public static void Finalizer(Player.FirearmController.Idling __instance)
     {
-        if (__instance.Player != Singleton<GameWorld>.Instance.MainPlayer)
+        if (!LocalPlayer.Is(__instance.Player))
             return;
         
         PlayerPoVFuckery.OverridePoV = false;

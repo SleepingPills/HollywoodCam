@@ -1,12 +1,19 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using Comfort.Common;
+using Diz.Binding;
 using EFT;
+using EFT.AnimatedInteractionsSubsystem;
+using EFT.Animations;
 using EFT.Ballistics;
 using EFT.CameraControl;
+using EFT.HealthSystem;
+using EFT.InventoryLogic;
 using EFT.Settings;
-using HarmonyLib;
 using HollywoodCam.Collision;
 using HollywoodCam.Helpers;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace HollywoodCam;
@@ -27,6 +34,10 @@ public static class CameraExtensions
 
 public class ThirdPersonView : MonoBehaviour
 {
+    // The one live view, null outside a raid. Set and cleared by the lifecycle patches (see Patches/Lifecycle.cs), and
+    // cleared in OnDestroy too.
+    public static ThirdPersonView Instance;
+
     public Player localPlayer;
 
     // The debug UI setting as of this frame's UpdateCamera: everything recorded only for the debug UI checks this, so with
@@ -155,7 +166,8 @@ public class ThirdPersonView : MonoBehaviour
     private int _openingCasts;
 
     // Per collider: whether a sight line passes it (chain link, grates, glass), from its ballistic material
-    private readonly System.Collections.Generic.Dictionary<int, bool> _seeThroughCache = new();
+    // Keyed by the raw 64 bit entity id. In Unity 6 GetInstanceID() only returns its lower half.
+    private readonly Dictionary<ulong, bool> _seeThroughCache = new();
     private const int SeeThroughCacheLimit = 4096;
 
     // State
@@ -209,6 +221,8 @@ public class ThirdPersonView : MonoBehaviour
     // Set by free look input (the look axes only carry the mouse while the key is held), cleared by the game's
     // ResetLookDirection, which the key's release sends
     private bool _orbitHeld;
+    // Player.MouseLookControl as of the last LateUpdate with the orbit held
+    private bool _orbitMouseLook;
 
     // The offset the aim maths models the camera at (see UpdateAimOffset). _currentOffset is collision-solved in the view
     // frame, which an orbit swings away from the aim frame; re-used as is, an orbit into a wall would move the aim.
@@ -269,7 +283,8 @@ public class ThirdPersonView : MonoBehaviour
 
     // Procedural weight on the walk and sprint cycle (see GaitPoser), applied from the Player.FBBIKUpdate postfix
     private GaitPoser _gaitPoser;
-    // Cosmetic recoil push of the upper body per shot (see ShoulderRecoilPoser), applied from the Player.IkProcess prefix
+    // Cosmetic recoil push of the upper body per shot (see ShoulderRecoilPoser), applied from the
+    // Player.EnqueueLocalSceneIkPlayer prefix
     private ShoulderRecoilPoser _shoulderRecoilPoser;
 
     private EventHandler _adsModeOpticChanged;
@@ -279,6 +294,78 @@ public class ThirdPersonView : MonoBehaviour
     private Player.FirearmController _firearmController;
 
     private SettingsManager _gameSettings;
+
+    // Reading a game object through the interop returns a managed wrapper, which is allocated again whenever nothing
+    // has kept the last one alive. The ones read every frame are held here.
+    // Assigned once when the player is created, so read once. On first use: localPlayer is set after Awake.
+    private MovementContext _movementContext;
+    private ProceduralWeaponAnimation _weaponAnimation;
+    private PlayerBody _playerBody;
+    private PlayerBones _playerBones;
+    private IHealthController _healthController;
+    private Transform _cam;
+    private BindableState<EPointOfView> _bodyPointOfView;
+    private DictionaryListHydra<EquipmentSlot, PlayerBody.SlotView> _slotViews;
+    private Il2CppSystem.Collections.Generic.HashSet<Collider> _bodyPartColliders;
+    private Transform _ribcageBone;
+    private Transform _headBone;
+    private Transform _pelvisBone;
+    private Transform _bodyBone;
+    private Transform _animatedBone;
+
+    // These can change, so they are still read from the game every time and only held to keep the wrapper alive
+    private Transform _eyeTransform;
+    private Transform _bodyRoot;
+    private Player.AbstractHandsController _hands;
+    private GameObject _handsRoot;
+    private Transform _handsRootTransform;
+    private BifacialTransform _fireport;
+    private Transform _fireportBone;
+    private BaseMovementState _state;
+    private MovementState _managedState;
+    private PlayerAnimator _playerAnimator;
+    private IAnimatedInteractions _animatedInteractions;
+    private Il2CppSystem.Action<Player> _rotationAction;
+    private Il2CppSystem.Action<Player> _defaultRotationFunction;
+    private ProceduralWeaponAnimation.SightNBone _currentScope;
+    private Item _itemInHands;
+    private InventoryController _inventoryController;
+    private Inventory _inventory;
+    private InventoryEquipment _equipment;
+    private readonly List<HeldSlot> _heldSlots = [];
+    private ICameraManager _cameraManager;
+    private Camera _gameCamera;
+    private Texture2D _whiteTexture;
+
+    private MovementContext Movement => _movementContext ??= localPlayer.MovementContext;
+    private ProceduralWeaponAnimation WeaponAnimation => _weaponAnimation ??= localPlayer.ProceduralWeaponAnimation;
+    private PlayerBody Body => _playerBody ??= localPlayer.PlayerBody;
+    private PlayerBones Bones => _playerBones ??= localPlayer.PlayerBones;
+    private Transform Cam => _cam ??= localPlayer.CameraPosition;
+    private bool IsPlayerAlive => (_healthController ??= localPlayer.HealthController).IsAlive;
+
+    private Transform RibcageBone => _ribcageBone != null ? _ribcageBone : _ribcageBone = Bones != null ? Bones.Ribcage?.Original : null;
+    private Transform HeadBone => _headBone != null ? _headBone : _headBone = Bones != null ? Bones.Head?.Original : null;
+    private Transform PelvisBone => _pelvisBone != null ? _pelvisBone : _pelvisBone = Bones != null ? Bones.Pelvis?.Original : null;
+    private Transform BodyBone => _bodyBone != null ? _bodyBone : _bodyBone = Bones != null ? Bones.BodyTransform?.Original : null;
+    private Transform AnimatedBone => _animatedBone != null ? _animatedBone : _animatedBone = Bones != null ? Bones.AnimatedTransform?.Original : null;
+
+    /// <summary>
+    ///     One slot view's wrappers for SyncHolsteredEquipmentVisibility. SlotView replaces its renderer array with every
+    ///     model and never writes into it, so the renderers are copied out again only when the array is another one.
+    /// </summary>
+    private sealed class HeldSlot
+    {
+        public PlayerBody.SlotView View;
+        public Il2CppReferenceArray<Renderer> Source;
+        public Renderer[] Renderers;
+        public Slot RealSlot;
+        public Item RealItem;
+    }
+
+    public ThirdPersonView(IntPtr pointer) : base(pointer)
+    {
+    }
 
     public void Awake()
     {
@@ -352,7 +439,7 @@ public class ThirdPersonView : MonoBehaviour
         if (collider == null)
             return true;
 
-        var id = collider.GetInstanceID();
+        var id = collider.GetEntityId().m_rawData;
         if (_seeThroughCache.TryGetValue(id, out var seeThrough))
             return seeThrough;
 
@@ -373,6 +460,10 @@ public class ThirdPersonView : MonoBehaviour
 
     public void OnDestroy()
     {
+        // By reference: this object is already null to Unity's comparison by now
+        if (ReferenceEquals(Instance, this))
+            Instance = null;
+
         Plugin.AdsModeOptic.SettingChanged -= _adsModeOpticChanged;
         Plugin.AdsModeBasic.SettingChanged -= _adsModeBasicChanged;
 
@@ -408,8 +499,8 @@ public class ThirdPersonView : MonoBehaviour
     }
 
     /// <summary>
-    ///     From the Player.FBBIKUpdate postfix, once per frame on VisualPass's full path: after the full body IK, before the
-    ///     hands are placed at the ribcage.
+    ///     From the Player.FBBIKUpdate postfix, once per frame on VisualPass's full path: before the hands are placed at the
+    ///     ribcage. FBBIKUpdate only queues the full body IK, it is solved at the end of the player's LateUpdate.
     /// </summary>
     public void OnBodyIkSolved()
     {
@@ -419,7 +510,7 @@ public class ThirdPersonView : MonoBehaviour
         if (localPlayer == null || _gaitPoser == null)
             return;
 
-        var movementContext = localPlayer.MovementContext;
+        var movementContext = Movement;
         if (movementContext == null)
             return;
 
@@ -451,10 +542,10 @@ public class ThirdPersonView : MonoBehaviour
             fadeReason = "Prone";
         else if (IsGaitBlockedState(movementContext))
             fadeReason = "Vault/climb";
-        else if (movementContext.PlayerAnimator != null && movementContext.PlayerAnimator.AnimatedInteractions is { IsInteractionPlaying: true })
+        else if (IsInteractionPlaying(movementContext))
             fadeReason = "Interaction";
 
-        var pwa = localPlayer.ProceduralWeaponAnimation;
+        var pwa = WeaponAnimation;
         var scale = pwa != null && pwa.IsAiming ? GaitPoser.AimingScale : 1f;
         scale *= Mathf.Lerp(GaitPoser.FullCrouchScale, 1f, Mathf.Clamp01(movementContext.SmoothedPoseLevel));
 
@@ -465,9 +556,9 @@ public class ThirdPersonView : MonoBehaviour
     ///     States whose animation moves the whole body on its own (vaults and climbs, door kicks). The vault and climb states
     ///     only swap the rotation function (IsBodyPosedByGame) above their hands-free height, so the low ones need this.
     /// </summary>
-    private static bool IsGaitBlockedState(MovementContext movementContext)
+    private bool IsGaitBlockedState(MovementContext movementContext)
     {
-        var state = movementContext.CurrentState;
+        var state = _state = movementContext.CurrentState;
         if (state == null)
             return false;
 
@@ -487,16 +578,24 @@ public class ThirdPersonView : MonoBehaviour
         }
     }
 
+    private bool IsInteractionPlaying(MovementContext movementContext)
+    {
+        _playerAnimator = movementContext.PlayerAnimator;
+        _animatedInteractions = _playerAnimator != null ? _playerAnimator.AnimatedInteractions : null;
+        return _animatedInteractions is { IsInteractionPlaying: true };
+    }
+
     /// <summary>
-    ///     From the Player.IkProcess prefix, once per frame on VisualPass's full path: the weapon is placed and the upper
-    ///     arms pinned, the arm IK is next. rightHandWeight is the game's right arm IK weight; markers its hand IK markers.
+    ///     From the Player.EnqueueLocalSceneIkPlayer prefix, once per frame on VisualPass's full path: the weapon is placed
+    ///     and the upper arms pinned. The arm IK is queued next and solved, after the full body IK, at the end of the
+    ///     player's LateUpdate. rightHandWeight is the game's right arm IK weight; markers its hand IK markers.
     /// </summary>
-    public void OnArmIkStarting(float rightHandWeight, Transform[] markers)
+    public void OnArmIkStarting(float rightHandWeight, Il2CppReferenceArray<Transform> markers)
     {
         if (localPlayer == null || _shoulderRecoilPoser == null)
             return;
 
-        var movementContext = localPlayer.MovementContext;
+        var movementContext = Movement;
         if (movementContext == null)
             return;
 
@@ -529,9 +628,9 @@ public class ThirdPersonView : MonoBehaviour
         string fadeReason = null;
         if (IsGaitBlockedState(movementContext))
             fadeReason = "Vault/climb";
-        else if (movementContext.PlayerAnimator != null && movementContext.PlayerAnimator.AnimatedInteractions is { IsInteractionPlaying: true })
+        else if (IsInteractionPlaying(movementContext))
             fadeReason = "Interaction";
-        else if (localPlayer.HandsController is not Player.FirearmController)
+        else if ((_hands = localPlayer.HandsController) is not Player.FirearmController)
             fadeReason = "No firearm";
 
         // Lying on the chest there is little to twist; crouched a little less than standing
@@ -585,33 +684,49 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private void SyncHolsteredEquipmentVisibility()
     {
-        var body = localPlayer.PlayerBody;
-        if (body?.SlotViews == null)
+        _slotViews ??= Body?.SlotViews;
+        if (_slotViews == null)
             return;
 
-        var itemInHands = localPlayer.HandsController?.Item;
+        _itemInHands = _hands?.Item;
 
         // NB: compare against the REAL inventory slot, not slotView.ContainedItem.
         // slotView.ContainedItem is _slot.ReactiveContainedItem, and other mods can hand PlayerBody a cloned
         // equipment -- Transmog does exactly this (CloneVisibleItem in its PlayerBody.Init patch) -- so the
         // body's slot items are clones with different instance ids and never reference-match the hands item.
         // The real equipment is untouched, so resolving the slot there is clone-proof.
-        var equipment = localPlayer.InventoryController?.Inventory?.Equipment;
+        _inventoryController = localPlayer.InventoryController;
+        _inventory = _inventoryController?.Inventory;
+        _equipment = _inventory?.Equipment;
 
         // DictionaryListHydra exposes Count/GetByIndex rather than a Values collection.
-        for (var s = 0; s < body.SlotViews.Count; s++)
+        var count = _slotViews.Count;
+        for (var s = 0; s < count; s++)
         {
-            var slotView = body.SlotViews.GetByIndex(s);
-            var renderers = slotView?.Renderers;
-            if (renderers == null)
+            if (s == _heldSlots.Count)
+                _heldSlots.Add(new HeldSlot());
+
+            var held = _heldSlots[s];
+            var slotView = held.View = _slotViews.GetByIndex(s);
+            var source = slotView?.Renderers;
+            if (source == null)
                 continue;
 
-            var realItemInSlot = equipment?.GetSlot(slotView.EquipmentSlot)?.ContainedItem;
-            var shouldShow = itemInHands == null || realItemInSlot == null || realItemInSlot != itemInHands;
-            for (var i = 0; i < renderers.Length; i++)
+            if (held.Source != source)
             {
-                if (renderers[i] != null && renderers[i].enabled != shouldShow)
-                    renderers[i].enabled = shouldShow;
+                held.Source = source;
+                held.Renderers = new Renderer[source.Length];
+                for (var i = 0; i < held.Renderers.Length; i++)
+                    held.Renderers[i] = source[i];
+            }
+
+            held.RealSlot = _equipment?.GetSlot(slotView.EquipmentSlot);
+            held.RealItem = held.RealSlot?.ContainedItem;
+            var shouldShow = _itemInHands == null || held.RealItem == null || held.RealItem != _itemInHands;
+            foreach (var slotRenderer in held.Renderers)
+            {
+                if (slotRenderer != null && slotRenderer.enabled != shouldShow)
+                    slotRenderer.enabled = shouldShow;
             }
         }
     }
@@ -632,7 +747,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private void UpdateHud()
     {
-        var show = localPlayer.HealthController.IsAlive && (_debug || IsCrosshairShown);
+        var show = IsPlayerAlive && (_debug || IsCrosshairShown);
         if (show == _hudEnabled || _hud == null)
             return;
 
@@ -651,7 +766,7 @@ public class ThirdPersonView : MonoBehaviour
         // NB: Has to be LateUpdate as doing all this in Update can cause the camera to occasionally clip into the wall when mousing violently.
         HandleInputs();
 
-        if (localPlayer.CameraPosition == null || !localPlayer.HealthController.IsAlive)
+        if (Cam == null || !IsPlayerAlive)
             return;
 
         // Before the 1st person early returns: it is the same body in either view. Walk tracking first, the torso
@@ -664,7 +779,7 @@ public class ThirdPersonView : MonoBehaviour
 
         // Every frame, 1st person included (where it snaps), so 3rd person always starts with the pivot on the eye.
         // Before anything this frame reads the pivot: CaptureGameRotation's seed, the pivot placement.
-        var eyeTransform = localPlayer.CameraPosition.parent;
+        var eyeTransform = _eyeTransform = Cam.parent;
         if (eyeTransform != null)
             UpdatePivotFilter(eyeTransform);
 
@@ -675,8 +790,9 @@ public class ThirdPersonView : MonoBehaviour
             CloseConvergenceHold();
         }
 
-        _handsController = localPlayer.HandsController as Player.ItemHandsController;
-        _firearmController = localPlayer.HandsController as Player.FirearmController;
+        _hands = localPlayer.HandsController;
+        _handsController = _hands as Player.ItemHandsController;
+        _firearmController = _hands as Player.FirearmController;
 
         // Before the crosshair (DrawHud), which casts with it whether or not convergence ran
         RefreshAimIgnores();
@@ -690,7 +806,7 @@ public class ThirdPersonView : MonoBehaviour
 
         if (Plugin.CameraStanceSwapOnLeanEnabled.Value)
         {
-            _cameraStance = localPlayer.MovementContext.Tilt switch
+            _cameraStance = Movement.Tilt switch
             {
                 < 0 => -1,
                 > 0 => 1,
@@ -704,15 +820,15 @@ public class ThirdPersonView : MonoBehaviour
             {
                 case GunStanceSyncEnum.Cam:
                 {
-                    if ((localPlayer.MovementContext.LeftStanceEnabled && _cameraStance > 0f)
-                        || (!localPlayer.MovementContext.LeftStanceEnabled && _cameraStance < 0f))
+                    if ((Movement.LeftStanceEnabled && _cameraStance > 0f)
+                        || (!Movement.LeftStanceEnabled && _cameraStance < 0f))
                         _firearmController.ChangeLeftStance();
 
                     break;
                 }
                 case GunStanceSyncEnum.Lean when Plugin.GunStanceReset.Value:
                 {
-                    if (localPlayer.MovementContext.LeftStanceEnabled && localPlayer.MovementContext.Tilt == 0f)
+                    if (Movement.LeftStanceEnabled && Movement.Tilt == 0f)
                         _firearmController.ChangeLeftStance();
 
                     break;
@@ -722,7 +838,7 @@ public class ThirdPersonView : MonoBehaviour
             }
         }
 
-        var newScopeIsOptic = _firearmController != null && localPlayer.ProceduralWeaponAnimation.CurrentScope.IsOptic;
+        var newScopeIsOptic = _firearmController != null && (_currentScope = WeaponAnimation.CurrentScope).IsOptic;
 
         // Reset the ADS mode variables in case the memory is switched off
         if (!Plugin.AdsModeRememberEnabled.Value && newScopeIsOptic != _currentScopeIsOptic && localPlayer.PointOfView == EPointOfView.ThirdPerson)
@@ -742,7 +858,7 @@ public class ThirdPersonView : MonoBehaviour
         }
 
         // Force to first person when mounting stationary weapons. They tend to glitch out otherwise.
-        if (!_thirdPersonEnabled || localPlayer.MovementContext.StationaryWeapon != null)
+        if (!_thirdPersonEnabled || Movement.StationaryWeapon != null)
         {
             if (localPlayer.PointOfView != EPointOfView.ThirdPerson) return;
 
@@ -811,7 +927,7 @@ public class ThirdPersonView : MonoBehaviour
                 if (!_unknownAdsModeLogged)
                 {
                     _unknownAdsModeLogged = true;
-                    Plugin.Log.LogError($"Unknown ADS mode selected: {adsModeSelected}");
+                    Plugin.LogSource.LogError($"Unknown ADS mode selected: {adsModeSelected}");
                 }
 
                 break;
@@ -829,7 +945,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private void UpdateTorsoDeadzone()
     {
-        var movementContext = localPlayer.MovementContext;
+        var movementContext = Movement;
         if (movementContext == null)
             return;
 
@@ -861,7 +977,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     public bool IsMovingDeadzoneFor(MovementContext movementContext)
     {
-        return movementContext == localPlayer.MovementContext && Plugin.MovingTorsoDeadzone.Value > 0f && IsCapturingLook;
+        return movementContext == Movement && Plugin.MovingTorsoDeadzone.Value > 0f && IsCapturingLook;
     }
 
     /// <summary>
@@ -878,10 +994,11 @@ public class ThirdPersonView : MonoBehaviour
     ///     The plain walking state, not its sprint and prone-move subclasses (nor Fika's observed ones, which are never the
     ///     local player's). The game creates the walking state as exactly MovePlayerState (MovementContext.GetNewState).
     /// </summary>
-    private static MovePlayerState GetWalkingState(MovementContext movementContext)
+    private MovePlayerState GetWalkingState(MovementContext movementContext)
     {
-        var state = movementContext.CurrentState;
-        return state != null && state.GetType() == typeof(MovePlayerState) ? (MovePlayerState)state : null;
+        var state = _state = movementContext.CurrentState;
+        // Exactly MovePlayerState, by its native class: the sprint and prone move states derive from it and do not count
+        return state != null && state.ObjectClass == Il2CppClassPointerStore<MovePlayerState>.NativeClassPtr ? state.TryCast<MovePlayerState>() : null;
     }
 
     /// <summary>
@@ -891,7 +1008,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private void UpdateWalkTracking()
     {
-        var movementContext = localPlayer.MovementContext;
+        var movementContext = Movement;
         if (movementContext == null)
             return;
 
@@ -933,7 +1050,7 @@ public class ThirdPersonView : MonoBehaviour
         if (_walkInput.sqrMagnitude <= WalkInputMinSqr || _horizontalVelocity.sqrMagnitude < TravelErrorMinSpeed * TravelErrorMinSpeed)
             return float.NaN;
 
-        var intended = Quaternion.Euler(0f, localPlayer.MovementContext.Yaw, 0f) * new Vector3(_walkInput.x, 0f, _walkInput.y);
+        var intended = Quaternion.Euler(0f, Movement.Yaw, 0f) * new Vector3(_walkInput.x, 0f, _walkInput.y);
         return Vector3.SignedAngle(intended, _horizontalVelocity, Vector3.up);
     }
 
@@ -942,12 +1059,12 @@ public class ThirdPersonView : MonoBehaviour
     ///     entered while lying down. The state names cover what it misses: the prone states until the state machine catches
     ///     up with a stand request, and Prone2Stand, which runs on the prone limit until its Exit resets it.
     /// </summary>
-    private static bool IsProneOrTransitioning(MovementContext movementContext)
+    private bool IsProneOrTransitioning(MovementContext movementContext)
     {
         if (movementContext.IsInPronePose)
             return true;
 
-        var state = movementContext.CurrentState;
+        var state = _state = movementContext.CurrentState;
         if (state == null)
             return false;
 
@@ -996,7 +1113,7 @@ public class ThirdPersonView : MonoBehaviour
 
         _sprintFlag = localPlayer.IsSprintEnabled;
 
-        var eyeTransform = localPlayer.CameraPosition.parent;
+        var eyeTransform = _eyeTransform = Cam.parent;
         if (eyeTransform == null)
             return;
 
@@ -1125,7 +1242,7 @@ public class ThirdPersonView : MonoBehaviour
         // Written in world space: Cam's parent is re-rotated by the game every frame, the rig is what we aim with.
         // The game copies Cam onto the real camera right after this, in the same PlayerCameraController.LateUpdate.
         // The view rotation: the pivot already carries it, the free look orbit included.
-        localPlayer.CameraPosition.SetPositionAndRotation(_rig.Pivot.TransformPoint(_currentOffset), _rig.ViewRotation);
+        Cam.SetPositionAndRotation(_rig.Pivot.TransformPoint(_currentOffset), _rig.ViewRotation);
     }
 
     /// <summary>
@@ -1175,7 +1292,7 @@ public class ThirdPersonView : MonoBehaviour
         // numbers are only built while the debug UI can show them
         var describe = _debug;
 
-        var lean = localPlayer.MovementContext.SmoothedTilt;
+        var lean = Movement.SmoothedTilt;
         if (Mathf.Abs(lean) < OpeningCamera.LeanEnter)
         {
             _openingStatus = "off: not leaning";
@@ -1283,7 +1400,7 @@ public class ThirdPersonView : MonoBehaviour
         var forward = frame.forward;
         var eye = eyeTransform.position;
         var body = GetBodyShape();
-        var lean = localPlayer.MovementContext.SmoothedTilt;
+        var lean = Movement.SmoothedTilt;
         var retreating = _opening.State == OpeningCamera.Phase.Retreating;
 
         // Toward the bootstrap waypoint, the head when retreating, or the offset
@@ -1765,10 +1882,9 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private BodyShape GetBodyShape()
     {
-        var bones = localPlayer.PlayerBones;
-        var head = bones != null ? bones.Head?.Original : null;
-        var ribcage = bones != null ? bones.Ribcage?.Original : null;
-        var pelvis = bones != null ? bones.Pelvis?.Original : null;
+        var head = HeadBone;
+        var ribcage = RibcageBone;
+        var pelvis = PelvisBone;
 
         if (head == null || ribcage == null || pelvis == null)
             return default;
@@ -1874,12 +1990,11 @@ public class ThirdPersonView : MonoBehaviour
         yaw = Quaternion.identity;
         rawOffset = default;
 
-        var bones = localPlayer.PlayerBones;
-        var body = bones != null ? bones.BodyTransform?.Original : null;
+        var body = BodyBone;
         if (body == null)
             return false;
 
-        var animated = bones.AnimatedTransform?.Original;
+        var animated = AnimatedBone;
         var anchor = animated != null ? animated.position : body.position;
 
         // From the forward vector, as CameraRig.SyncFrom: only the heading, whatever the body's pitch (prone on a slope)
@@ -1910,7 +2025,8 @@ public class ThirdPersonView : MonoBehaviour
 
         // ADS in 3rd person aims precisely, the camera stays on the character there (1st person ADS is bypassed anyway)
         // Read live: _handsController is only refreshed after this runs
-        var handsController = localPlayer.HandsController as Player.ItemHandsController;
+        _hands = localPlayer.HandsController;
+        var handsController = _hands as Player.ItemHandsController;
         var aiming = handsController != null && handsController.IsAiming;
         var followScale = aiming ? 0f : 1f;
         _followDeadzone = Mathf.MoveTowards(_followDeadzone, Mathf.Max(0f, Plugin.CameraFollowDeadzone.Value) * followScale, FollowDeadzoneRate * deltaTime);
@@ -1952,7 +2068,7 @@ public class ThirdPersonView : MonoBehaviour
 
         _orbitHeld = true;
 
-        var state = localPlayer.CurrentManagedState;
+        var state = _managedState = localPlayer.CurrentManagedState;
         if (state == null)
             return;
 
@@ -1963,8 +2079,8 @@ public class ThirdPersonView : MonoBehaviour
     }
 
     /// <summary>
-    ///     Called from the Player.ResetLookDirection postfix: the free look key was released (or a cutscene reset the
-    ///     look), the orbit returns from here on.
+    ///     Called from the MoveInputTranslator.TranslateCommand postfix on ECommand.ResetLookDirection: the free look key was
+    ///     released, the orbit returns from here on. Resets the game makes itself do not come this way, see UpdateOrbit.
     /// </summary>
     public void OnFreeLookReset()
     {
@@ -1977,9 +2093,19 @@ public class ThirdPersonView : MonoBehaviour
         {
             // 1st person (ADS included) keeps the game's native free look; a leftover orbit must not reappear later
             _orbitHeld = false;
+            _orbitMouseLook = false;
             _rig.ClearOrbit();
             return;
         }
+
+        // A cutscene or narrate screen resets the look without the command, and that call cannot be patched. The reset
+        // is the only thing that takes the mouse look flag away again, so let go of the orbit when it falls.
+        // The game only raises the flag on a frame where both look axes are non-zero, so an orbit made on one axis only is
+        // not released this way.
+        var mouseLook = _orbitHeld && localPlayer.MouseLookControl;
+        if (_orbitMouseLook && !mouseLook)
+            _orbitHeld = false;
+        _orbitMouseLook = mouseLook;
 
         if (!_orbitHeld)
             _rig.DecayOrbit(OrbitReturnRate, Time.deltaTime);
@@ -2008,7 +2134,7 @@ public class ThirdPersonView : MonoBehaviour
     ///     PlayerBody's value rather than Player.PointOfView, which our PoV override fakes as 1st person during VisualPass.
     ///     1st person ADS, the 3rd person toggle being off and stationary weapons all end up in 1st person here.
     /// </summary>
-    private bool IsViewThirdPerson => localPlayer.PlayerBody.PointOfView.Value == EPointOfView.ThirdPerson;
+    private bool IsViewThirdPerson => (_bodyPointOfView ??= Body.PointOfView).Value == EPointOfView.ThirdPerson;
 
     /// <summary>
     ///     The rotation function check covers the states that pose Cam's parent from something other than HandsRotation
@@ -2019,8 +2145,10 @@ public class ThirdPersonView : MonoBehaviour
     {
         get
         {
-            var movementContext = localPlayer.MovementContext;
-            return movementContext.RotationAction != MovementContext.DefaultRotationFunction
+            var movementContext = Movement;
+            _rotationAction = movementContext.RotationAction;
+            _defaultRotationFunction ??= MovementContext.DefaultRotationFunction;
+            return _rotationAction != _defaultRotationFunction
                    || movementContext.IsInMountedState
                    || movementContext.StationaryWeapon != null
                    || localPlayer.BtrState != EPlayerBtrState.Outside;
@@ -2038,7 +2166,7 @@ public class ThirdPersonView : MonoBehaviour
         aimDelta = rawDelta;
         hadInput = true;
 
-        var state = localPlayer.CurrentManagedState;
+        var state = _managedState = localPlayer.CurrentManagedState;
         // Player.Rotate rejects a non-finite delta itself, leave that (and its error log) to the game
         if (state == null || !CameraRig.IsFinite(rawDelta))
             return false;
@@ -2049,7 +2177,7 @@ public class ThirdPersonView : MonoBehaviour
         Vector2 scaledDelta = state.ClampRotation(rawDelta);
         _rig.AddAngles(scaledDelta.x, scaledDelta.y);
 
-        var current = localPlayer.MovementContext.Rotation;
+        var current = Movement.Rotation;
         var delta = ComputeAimRotation(current) - current;
 
         if (!CameraRig.IsFinite(delta))
@@ -2075,7 +2203,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     public void OnLookApplied()
     {
-        var actual = localPlayer.MovementContext.Rotation;
+        var actual = Movement.Rotation;
 
         // A state vetoed or altered the turn (prone against a wall, picking up) or a yaw/pitch limit clamped it. Pull the
         // rig back by the shortfall so the camera cannot run away from where the character is able to aim.
@@ -2157,10 +2285,10 @@ public class ThirdPersonView : MonoBehaviour
             return false;
         }
 
-        var ribcageBone = localPlayer.PlayerBones != null ? localPlayer.PlayerBones.Ribcage : null;
-        var eyeTransform = localPlayer.CameraPosition != null ? localPlayer.CameraPosition.parent : null;
+        var ribcageBone = RibcageBone;
+        var eyeTransform = Cam != null ? _eyeTransform = Cam.parent : null;
 
-        if (ribcageBone?.Original == null || eyeTransform == null)
+        if (ribcageBone == null || eyeTransform == null)
         {
             _convergenceFallback = "Missing transform";
             return false;
@@ -2169,7 +2297,7 @@ public class ThirdPersonView : MonoBehaviour
         // Where the hands were placed this frame: the shoulder recoil pose may still be moving the ribcage when Update
         // runs ahead of its restore
         if (_shoulderRecoilPoser == null || !_shoulderRecoilPoser.TryGetRibcagePositionBeforePose(out ribcage))
-            ribcage = ribcageBone.Original.position;
+            ribcage = ribcageBone.position;
         // Low-passed every LateUpdate, toward zero without a firearm, so it is valid whatever is in hands
         muzzleOffset = _aimSolver.MuzzleOffset;
         pivot = GetPivotPosition(eyeTransform);
@@ -2186,18 +2314,36 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private void RefreshAimIgnores()
     {
-        var bones = localPlayer.PlayerBones;
+        var bones = Bones;
         if (bones == null)
         {
             _aimSolver.SetIgnored(null, null, null);
             return;
         }
 
-        var body = bones.BodyTransform?.Original;
-        var hands = localPlayer.HandsController;
-        var handsRoot = hands != null ? hands.ControllerGameObject : null;
+        var body = BodyBone;
+        _bodyRoot = body != null ? body.root : null;
+        _hands = localPlayer.HandsController;
+        _bodyPartColliders ??= bones.BodyPartCollidersHashSet;
 
-        _aimSolver.SetIgnored(bones.BodyPartCollidersHashSet, body != null ? body.root : null, handsRoot != null ? handsRoot.transform : null);
+        _aimSolver.SetIgnored(_bodyPartColliders, _bodyRoot, GetHandsRoot(_hands));
+    }
+
+    private Transform GetHandsRoot(Player.AbstractHandsController hands)
+    {
+        _handsRoot = hands != null ? hands.ControllerGameObject : null;
+        _handsRootTransform = _handsRoot != null ? _handsRoot.transform : null;
+        return _handsRootTransform;
+    }
+
+    /// <summary>
+    ///     The held firearm's fireport, or null without one (mid setup). _fireportBone is its transform.
+    /// </summary>
+    private BifacialTransform GetFireport()
+    {
+        _fireport = _firearmController.CurrentFireport;
+        _fireportBone = _fireport?.Original;
+        return _fireportBone != null ? _fireport : null;
     }
 
     /// <summary>
@@ -2211,14 +2357,13 @@ public class ThirdPersonView : MonoBehaviour
 
         if (_firearmController != null)
         {
-            var handsRoot = _firearmController.ControllerGameObject;
-            var fireport = _firearmController.CurrentFireport;
+            var rootTransform = GetHandsRoot(_firearmController);
+            var fireport = GetFireport();
 
             // Nothing to measure (mid setup): hold the current offset rather than pull it toward the ribcage
-            if (handsRoot == null || fireport?.Original == null)
+            if (rootTransform == null || fireport == null)
                 return;
 
-            var rootTransform = handsRoot.transform;
             target = Quaternion.Inverse(rootTransform.rotation) * (fireport.position - rootTransform.position);
         }
 
@@ -2299,7 +2444,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     private void CaptureGameRotation()
     {
-        var current = localPlayer.MovementContext.Rotation;
+        var current = Movement.Rotation;
 
         if (_rigCapturing)
         {
@@ -2322,17 +2467,17 @@ public class ThirdPersonView : MonoBehaviour
         if (value == EPointOfView.ThirdPerson)
         {
             // The rig overwrites Cam's rotation from here on, so remember what 1st person had
-            _fpCamLocalRotation = localPlayer.CameraPosition.localRotation;
+            _fpCamLocalRotation = Cam.localRotation;
 
             // We force weapon handling to be first person. This allows optic sight rendering to work correctly (they don't render properly otherwise).
-            localPlayer.ProceduralWeaponAnimation.PointOfView = EPointOfView.FirstPerson;
+            WeaponAnimation.PointOfView = EPointOfView.FirstPerson;
             // Turnaway must be forced back to 3rd person otherwise the hands misbehave
-            localPlayer.ProceduralWeaponAnimation.TurnAway.PointOfView = value;
+            WeaponAnimation.TurnAway.PointOfView = value;
 
             localPlayer.POM.CameraCollider.enabled = false;
 
             // Force our own custom weapon animation strategy that enables proper recoil
-            localPlayer.ProceduralWeaponAnimation.SetStrategy(StaticData.CustomAnimStrategy);
+            WeaponAnimation.SetStrategy(StaticData.CustomAnimStrategy);
             CameraManager.Instance.Camera.nearClipPlane = 0.005f;
 
             // Re-enable recoil and hit reactions in third person
@@ -2345,20 +2490,20 @@ public class ThirdPersonView : MonoBehaviour
         {
             localPlayer.POM.CameraCollider.enabled = true;
             // Reset the offset back to the BSG default
-            localPlayer.CameraPosition.localPosition = _currentOffset = localPlayer.ProceduralWeaponAnimation.HandsContainer.CameraOffset;
+            Cam.localPosition = _currentOffset = WeaponAnimation.HandsContainer.CameraOffset;
             // The seed on the way back to 3rd person models the camera from here too, any orbit is gone in 1st person
             _aimOffset = _currentOffset;
             _aimOffsetDetached = false;
             // Drop the rotation the rig wrote in 3rd person. PWA.LerpCamera rewrites it every 1st person frame, this
             // only covers the frame of the switch. Its neutral value is prefab data, hence restoring rather than assuming.
-            localPlayer.CameraPosition.localRotation = _fpCamLocalRotation;
+            Cam.localRotation = _fpCamLocalRotation;
 
             // Explicitly set the pwa strategy to mounted in this case, because the game would just set it to the FP strategy and that's incorrect
             if (value == EPointOfView.FirstPerson)
             {
-                localPlayer.ProceduralWeaponAnimation.SetStrategy(
-                    localPlayer.ProceduralWeaponAnimation.IsMountedState
-                        ? localPlayer.MovementContext._mountingStrategy
+                WeaponAnimation.SetStrategy(
+                    WeaponAnimation.IsMountedState
+                        ? Movement._mountingStrategy
                         : StaticData.FpAnimStrategy
                 );
             }
@@ -2372,7 +2517,7 @@ public class ThirdPersonView : MonoBehaviour
 
     private void ScopeFoV()
     {
-        var currentScopeIsOptic = localPlayer.ProceduralWeaponAnimation.CurrentScope.IsOptic;
+        var currentScopeIsOptic = WeaponAnimation.CurrentScope.IsOptic;
         var fov = currentScopeIsOptic ? 35 : _gameSettings.Game.Settings.FieldOfView.Value + Plugin.AdsBasicFovChange.Value;
         SetFoV(fov);
     }
@@ -2397,7 +2542,7 @@ public class ThirdPersonView : MonoBehaviour
     /// </summary>
     public void DrawHud()
     {
-        if (localPlayer == null || !localPlayer.HealthController.IsAlive)
+        if (localPlayer == null || !IsPlayerAlive)
             return;
 
         // CollisionDebug.DrawCollisionInfo(_positionSolver.Phase1.CircleScan);
@@ -2406,9 +2551,9 @@ public class ThirdPersonView : MonoBehaviour
         // The frame's setting, as the debug records were made with
         if (_debug)
         {
-            var pwa = localPlayer.ProceduralWeaponAnimation;
-            var pwaStrat = Traverse.Create(pwa).Field("_strategy").GetValue();
-            var leftStanceCurve = Traverse.Create(pwa).Field("_leftStanceCurrentCurveValue").GetValue();
+            var pwa = WeaponAnimation;
+            var pwaStrat = pwa._strategy;
+            var leftStanceCurve = pwa._leftStanceCurrentCurveValue;
 
             var hitReactionsEnabled = false;
             
@@ -2424,7 +2569,7 @@ public class ThirdPersonView : MonoBehaviour
                 rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Grenadening: {ghc.CurrentOperation} State: {ghc.CurrentOperation.State}", centered: false);
             }
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"LeftStanceCurve: {leftStanceCurve}", centered: false);
-            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"StationaryWpn{localPlayer.MovementContext.StationaryWeapon}", centered: false);
+            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"StationaryWpn{Movement.StationaryWeapon}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"InteractionRay Pos: {localPlayer.InteractionRay.origin} Dir: {localPlayer.InteractionRay.direction}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Hit Reactions: {hitReactionsEnabled}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Environs: {localPlayer.Environment} roof: {localPlayer.IsUnderRoof}", centered: false);
@@ -2437,21 +2582,21 @@ public class ThirdPersonView : MonoBehaviour
                 rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Current Scope: {pwa.CurrentScope}", centered: false);
             }
 
-            var gameCamera = CameraManager.Instance.Camera;
-            var camTransform = localPlayer.CameraPosition;
+            var gameCamera = GetGameCamera();
+            var camTransform = Cam;
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Cam Near Clip Plane: {(gameCamera != null ? gameCamera.nearClipPlane.ToString() : "-")}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Line Scan Radius P1: {_positionSolver.Phase1.LineScanRadius} P2: {_positionSolver.Phase2.LineScanRadius} P3: {_positionSolver.Phase3.LineScanRadius}", centered: false);
-            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Player Velocity: {localPlayer.Velocity} Motion: {localPlayer.Motion} Rot: {localPlayer.MovementContext.Rotation}", centered: false);
-            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Hands To Body: {localPlayer.MovementContext.HandsToBodyAngle:F2} Trunk Limit: {localPlayer.TrunkRotationLimit:F2} Turning: {_torsoDeadzone.IsTurning} Prone Hold: {_torsoProneHold}", centered: false);
+            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Player Velocity: {localPlayer.Velocity} Motion: {localPlayer.Motion} Rot: {Movement.Rotation}", centered: false);
+            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Hands To Body: {Movement.HandsToBodyAngle:F2} Trunk Limit: {localPlayer.TrunkRotationLimit:F2} Turning: {_torsoDeadzone.IsTurning} Prone Hold: {_torsoProneHold}", centered: false);
             var travelError = GetTravelError();
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Moving Deadzone: {(_movingDeadzoneInControl ? "In control" : "Off")} Mode: {_movingDeadzone.Mode} Lag: {_movingDeadzone.Lag:F2} Blocked: {_walkBlocked} ({_walkBlockedTime:F2}s) | Speed: {_horizontalVelocity.magnitude:F2}m/s Travel Error: {(float.IsNaN(travelError) ? "-" : travelError.ToString("F2"))}", centered: false);
             var gait = _gaitPoser.Gait;
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Gait: Feet Sep: {_gaitPoser.FootSeparation:F2} Move W: {_gaitPoser.MovementWeight:F2}{(_gaitPoser.Airborne ? " (air)" : "")} Master: {_gaitPoser.Master:F2}{(_gaitPoser.Suppression != null ? " (" + _gaitPoser.Suppression + ")" : "")} Intensity: {_gaitPoser.Intensity:F2} | Dip Target: {gait.DipTarget * 100f:F2}cm Dip: {gait.Dip * 100f:F2}cm Sway: {gait.Sway * 100f:F2}cm Sag: {gait.Sag:F2} Head: {gait.Head:F2}", centered: false);
             var recoil = _shoulderRecoilPoser;
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Shoulder Recoil: Last Shot Back: {recoil.LastBack:F0} ({recoil.LastSource}) Class: {recoil.LastClassFactor:F2} Kick: {recoil.LastKick:F2} | Push: {recoil.Push * 100f:F2}cm = Rock {recoil.RockPush * 100f:F2}cm ({recoil.RockDegrees:F2}deg) + Twist {recoil.TwistPush * 100f:F2}cm ({recoil.TwistDegrees:F2}deg) + Clavicle {recoil.ClaviclePush * 100f:F2}cm ({recoil.ClavicleDegrees:F2}deg, {(recoil.ClavicleActive ? "on" : "off")}) Head: {recoil.HeadMove * 100f:F2}cm | Chain: {recoil.ChainLength} Reach Rock: {recoil.RockReach:F2} Rest: {recoil.RestReach:F2} | R Hand IK: {recoil.RightHandWeight:F3} Master: {recoil.Master:F2}{(recoil.Suppression != null ? " (" + recoil.Suppression + ")" : "")} Intensity: {recoil.Intensity:F2}", centered: false);
-            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Capturing: {IsCapturingLook} Default RotAction: {localPlayer.MovementContext.RotationAction == MovementContext.DefaultRotationFunction} BTR: {localPlayer.BtrState}", centered: false);
+            rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Capturing: {IsCapturingLook} Default RotAction: {Movement.RotationAction == MovementContext.DefaultRotationFunction} BTR: {localPlayer.BtrState}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Free Look Orbit Held: {_orbitHeld} Offset Yaw: {_rig.OrbitYaw:F2} Pitch: {_rig.OrbitPitch:F2} | Game MouseLookControl: {localPlayer.MouseLookControl} Resetting: {localPlayer.IsResettingLook} Head: {localPlayer.HeadRotation.ToString("F1")}", centered: false);
-            var playerRotation = localPlayer.MovementContext.Rotation;
+            var playerRotation = Movement.Rotation;
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Rig Yaw: {_rig.Yaw:F2} Pitch: {_rig.Pitch:F2} | Player Yaw: {playerRotation.x:F2} Pitch: {playerRotation.y:F2} | Rig - Player: {CameraRig.AngleDelta(playerRotation, _rig.Angles).ToString("F3")}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Last Reconcile Shortfall: {_lastReconcileShortfall.ToString("F3")}", centered: false);
             var holdState = IsConvergenceHoldOpen ? $"Open ({_convergenceHoldUntil - Time.time:F2}s)" : "Closed";
@@ -2459,8 +2604,8 @@ public class ThirdPersonView : MonoBehaviour
             // Miss angle from the real transforms: how far the actual line of fire is off the aim point. Judges the
             // "barrel rest direction = look forward" model, so it must not be computed from the model. Needs a barrel.
             var missAngle = "-";
-            if (_convergenceActive && _firearmController != null && _firearmController.CurrentFireport?.Original != null)
-                missAngle = Vector3.Angle(_firearmController.WeaponDirection, _aimSolver.AimPoint - _firearmController.CurrentFireport.position).ToString("F3");
+            if (_convergenceActive && _firearmController != null && GetFireport() != null)
+                missAngle = Vector3.Angle(_firearmController.WeaponDirection, _aimSolver.AimPoint - _fireport.position).ToString("F3");
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Muzzle Offset: {_aimSolver.MuzzleOffset.ToString("F3")} Miss Angle: {missAngle}", centered: false);
             rect = DebugUI.Label(new Vector2(50, rect.y + rect.height), $"Cam Offset: {_currentOffset} Aim Offset: {_aimOffset}{(_aimOffsetDetached ? " (detached)" : "")} PWA Offset: {pwa.HandsContainer.CameraOffset}", centered: false);
             var pivotFiltered = _pivotFilter.Offset;
@@ -2496,15 +2641,15 @@ public class ThirdPersonView : MonoBehaviour
         if (!_firearmController.IsAiming && Plugin.CrosshairAdsOnlyEnabled.Value)
             return;
 
-        var fireport = _firearmController.CurrentFireport;
-        if (fireport?.Original == null)
+        var fireport = GetFireport();
+        if (fireport == null)
             return;
 
         // The aim solver's cast (what bullets hit, characters included, our own colliders skipped), so the crosshair
         // lands on an enemy rather than the wall behind them
         var targetPoint = _aimSolver.CastHitPoint(fireport.position, _firearmController.WeaponDirection.normalized);
 
-        var screenPosition = CameraManager.Instance.Camera.WorldPointToVisibleScreenPoint(targetPoint);
+        var screenPosition = GetGameCamera().WorldPointToVisibleScreenPoint(targetPoint);
 
         if (screenPosition == Vector2.zero)
             return;
@@ -2523,7 +2668,7 @@ public class ThirdPersonView : MonoBehaviour
             return "Off";
 
         var c = _openingCheck;
-        var lean = localPlayer.MovementContext.SmoothedTilt;
+        var lean = Movement.SmoothedTilt;
         var state = _opening.Active
             ? $"{_opening.State}{(_opening.Bootstrapped ? " (through the opening" + (_opening.Travelling ? ", travelling)" : ")") : " (kept)")} {Time.time - _opening.Since:F1}s"
             : "Off";
@@ -2603,7 +2748,7 @@ public class ThirdPersonView : MonoBehaviour
         if (_levelsProbed == 0 || _intent.Count == 0)
             return;
 
-        var gameCamera = CameraManager.Instance.Camera;
+        var gameCamera = GetGameCamera();
         if (gameCamera == null)
             return;
 
@@ -2636,12 +2781,21 @@ public class ThirdPersonView : MonoBehaviour
         GUI.color = colorBackup;
     }
 
-    private static void DrawCrosshair(Vector2 position, float size, Color color, float thickness)
+    private Camera GetGameCamera()
+    {
+        _cameraManager = CameraManager.Instance;
+        return _gameCamera = _cameraManager.Camera;
+    }
+
+    private void DrawCrosshair(Vector2 position, float size, Color color, float thickness)
     {
         var colorBackup = GUI.color;
         GUI.color = color;
 
-        var texture = Texture2D.whiteTexture;
+        if (_whiteTexture == null)
+            _whiteTexture = Texture2D.whiteTexture;
+
+        var texture = _whiteTexture;
         GUI.DrawTexture(new Rect(position.x - size, position.y, size * 2 + thickness, thickness), texture);
         GUI.DrawTexture(new Rect(position.x, position.y - size, thickness, size * 2 + thickness), texture);
 

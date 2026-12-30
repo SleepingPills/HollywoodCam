@@ -1,7 +1,6 @@
 using System.Reflection;
-using Comfort.Common;
 using EFT;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace HollywoodCam.Patches;
@@ -24,7 +23,7 @@ public class SideStepPlayerStateEnterPrefixPatch : ModulePatch
     // ReSharper disable once InconsistentNaming
     public static void Prefix(SideStepPlayerState __instance)
     {
-        var view = Singleton<ThirdPersonView>.Instance;
+        var view = ThirdPersonView.Instance;
         if (view == null || __instance.MovementContext != view.localPlayer.MovementContext)
             return;
 
@@ -35,7 +34,8 @@ public class SideStepPlayerStateEnterPrefixPatch : ModulePatch
 /*
  * Moving torso deadzone (see MovingDeadzone and ThirdPersonView.IsMovingDeadzoneFor). Only the local player's plain
  * walking state is touched: the sprint and prone-move states (and Fika's observed states) are subclasses reaching the
- * same methods, hence the exact type test, which is also the cheap first check for every bot.
+ * same methods, hence the exact type test (the interop wraps every object as its real class), which is also the cheap
+ * first check for every bot.
  *
  * The legs: the walking state lerps _smoothedYawRotation to the look yaw within a few frames and turns the body to it.
  * Here the controller advances it instead; writing the result back to the same field keeps a hand-back to the original
@@ -55,7 +55,7 @@ public class MovePlayerStateUpdateRotationPrefixPatch : ModulePatch
         if (__instance.GetType() != typeof(MovePlayerState))
             return true;
 
-        var view = Singleton<ThirdPersonView>.Instance;
+        var view = ThirdPersonView.Instance;
         var movementContext = __instance.MovementContext;
         if (view == null || !view.IsMovingDeadzoneFor(movementContext))
             return true;
@@ -89,7 +89,7 @@ public class MovePlayerStateConvertDirectionFromLocalToGlobalPrefixPatch : Modul
         if (__instance.GetType() != typeof(MovePlayerState))
             return true;
 
-        var view = Singleton<ThirdPersonView>.Instance;
+        var view = ThirdPersonView.Instance;
         var movementContext = __instance.MovementContext;
         if (view == null || !view.IsMovingDeadzoneFor(movementContext))
             return true;

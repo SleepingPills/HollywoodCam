@@ -106,6 +106,7 @@ public class IntentProbe
     private readonly int _mask;
     private readonly Func<Collider, bool> _isOwn;
     private readonly Func<Collider, bool> _isSeeThrough;
+    private readonly HitColliders _colliders = new();
 
     // Sample order: centre, near points, inner ring, outer rays. Evaluate checks them in this order, most important first.
     public readonly Vector3[] Targets = new Vector3[MaxTargets];
@@ -276,7 +277,7 @@ public class IntentProbe
         if (Geometry.SegmentPointDistance(camera, eye, hit.point) > NearRadius)
             return TargetView.Far;
 
-        if (_isSeeThrough(hit.collider))
+        if (_isSeeThrough(_colliders.Get(hit)))
             return TargetView.Visible;
 
         if (_onSurface[index]
@@ -325,7 +326,7 @@ public class IntentProbe
             if (!CollisionUtils.Raycast(origin + direction * travelled, direction, out hit, maxDistance - travelled, mask))
                 return false;
 
-            if (!_isOwn(hit.collider))
+            if (!_isOwn(_colliders.Get(hit)))
             {
                 hit.distance += travelled;
                 return true;

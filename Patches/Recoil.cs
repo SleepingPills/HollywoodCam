@@ -1,9 +1,7 @@
 using System.Reflection;
-using Comfort.Common;
 using EFT;
 using EFT.Animations;
-using SPT.Reflection.Patching;
-using UnityEngine;
+using SPTushonka.Reflection.Patching;
 
 namespace HollywoodCam.Patches;
 
@@ -29,43 +27,42 @@ public class ProceduralWeaponAnimationShootPostfixPatch : ModulePatch
     // ReSharper disable once InconsistentNaming
     public static void Postfix(ProceduralWeaponAnimation __instance, float str)
     {
-        var localPlayer = Singleton<GameWorld>.Instance?.MainPlayer;
-        if (localPlayer == null || __instance != localPlayer.ProceduralWeaponAnimation)
+        // The view first, it is the only consumer. This runs for every shot of every bot.
+        var view = ThirdPersonView.Instance;
+        if (view is null || !LocalPlayer.IsWeaponAnimation(__instance))
             return;
 
         // Shoot itself does nothing with the shooting mask off, so neither does the push
         if ((__instance.Mask & EProceduralAnimationMask.Shooting) == 0)
             return;
 
-        var view = Singleton<ThirdPersonView>.Instance;
         if (view != null)
             view.OnShotFired(__instance, str);
     }
 }
 
 /// <summary>
-///     The write point: Player.IkProcess runs on VisualPass's full path after the hands object is placed at the ribcage
-///     and the upper arms are pinned to the hands rig, and right before the arm IK solves the hands onto the weapon.
-///     _firstPersonRightHand is set just before it; below 1 the game moves the weapon to the right palm after the IK.
+///     The write point: VisualPass's full path queues the player's arm IK here, after the hands object is placed at the
+///     ribcage and the upper arms are pinned to the hands rig. The game solves the queue at the end of the player's
+///     LateUpdate, from the bones and markers as they are then, and puts the hands onto the weapon.
+///     _firstPersonRightHand is set just before; below 1 the game moves the weapon to the right palm after the IK.
 /// </summary>
-public class PlayerIkProcessPrefixPatch : ModulePatch
+public class PlayerEnqueueLocalSceneIkPlayerPrefixPatch : ModulePatch
 {
     protected override MethodBase GetTargetMethod()
     {
-        return typeof(Player).GetMethod(nameof(Player.IkProcess));
+        return typeof(Player).GetMethod(nameof(Player.EnqueueLocalSceneIkPlayer));
     }
 
     [PatchPrefix]
-    // ReSharper disable InconsistentNaming
-    public static void Prefix(Player __instance, float ____firstPersonRightHand, Transform[] ____markers)
-    // ReSharper restore InconsistentNaming
+    public static void Prefix(Player player)
     {
-        // The static first: Fika's remote players call IkProcess from their own visual pass
-        if (!LocalVisualPass.Running || __instance != Singleton<GameWorld>.Instance.MainPlayer)
+        // The static first: every bot comes through here, and Fika's remote players from their own visual pass
+        if (!LocalVisualPass.Running || !LocalPlayer.Is(player))
             return;
 
-        var view = Singleton<ThirdPersonView>.Instance;
+        var view = ThirdPersonView.Instance;
         if (view != null)
-            view.OnArmIkStarting(____firstPersonRightHand, ____markers);
+            view.OnArmIkStarting(player._firstPersonRightHand, LocalPlayer.Markers);
     }
 }

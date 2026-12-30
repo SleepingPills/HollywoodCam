@@ -1,8 +1,8 @@
-﻿using System.Reflection;
+using System.Reflection;
 using Comfort.Common;
 using EFT;
 using EFT.Settings;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 namespace HollywoodCam.Patches;
 
@@ -14,17 +14,17 @@ public class FirearmControllerUpdateSensitivityPrefixPatchPatch : ModulePatch
     }
 
     [PatchPrefix]
-    // ReSharper disable InconsistentNaming
-    public static bool Prefix(Player.FirearmController __instance, ref float ____aimingSens)
+    // ReSharper disable once InconsistentNaming
+    public static bool Prefix(Player.FirearmController __instance)
     {
-        var localPlayer = Singleton<GameWorld>.Instance.MainPlayer;
+        var localPlayer = Singleton<GameWorld>.Instance?.MainPlayer;
 
         if (localPlayer == null || __instance != localPlayer.HandsController)
             return true;
 
         if (localPlayer.PointOfView != EPointOfView.ThirdPerson || !__instance.IsAiming) return true;
 
-        ____aimingSens = Singleton<SettingsManager>.Instance.Control.Settings.MouseAimingSensitivity * Plugin.AdsThirdPersonSensitivity.Value;
+        __instance._aimingSens = Singleton<SettingsManager>.Instance.Control.Settings.MouseAimingSensitivity * Plugin.AdsThirdPersonSensitivity.Value;
         return false;
     }
 }

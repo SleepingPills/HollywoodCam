@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+using HollywoodCam.Collision;
 using UnityEngine;
 
 namespace HollywoodCam;
@@ -24,9 +24,14 @@ public class AimSolver
     private readonly int _hitMask;
 
     // What counts as the local player's own geometry, refreshed by the caller before casting
-    private HashSet<Collider> _ignoredColliders;
+    private Il2CppSystem.Collections.Generic.HashSet<Collider> _ignoredColliders;
     private Transform _ignoredRootA;
     private Transform _ignoredRootB;
+
+    // The hit colliders' wrappers, and the last collider's transform and root, held so they are not allocated per cast
+    private readonly HitColliders _hitColliders = new();
+    private Transform _lastTransform;
+    private Transform _lastRoot;
 
     private bool _hasMuzzleOffset;
     private Vector3 _muzzleOffset;
@@ -45,7 +50,7 @@ public class AimSolver
         _hitMask = hitMask;
     }
 
-    public void SetIgnored(HashSet<Collider> colliders, Transform rootA, Transform rootB)
+    public void SetIgnored(Il2CppSystem.Collections.Generic.HashSet<Collider> colliders, Transform rootA, Transform rootB)
     {
         _ignoredColliders = colliders;
         _ignoredRootA = rootA;
@@ -214,7 +219,7 @@ public class AimSolver
                 return maxDistance;
 
             travelled += hit.distance;
-            if (!IsIgnored(hit.collider))
+            if (!IsIgnored(_hitColliders.Get(hit)))
                 return travelled;
 
             // Restart just inside the collider we own: a ray does not hit a collider it starts inside
@@ -238,8 +243,9 @@ public class AimSolver
         if (_ignoredRootA == null && _ignoredRootB == null)
             return false;
 
-        var root = collider.transform.root;
-        return root == _ignoredRootA || root == _ignoredRootB;
+        _lastTransform = collider.transform;
+        _lastRoot = _lastTransform.root;
+        return _lastRoot == _ignoredRootA || _lastRoot == _ignoredRootB;
     }
 
     /// <summary>

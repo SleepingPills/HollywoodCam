@@ -4,6 +4,7 @@ using EFT;
 using EFT.Animations;
 using EFT.Animations.NewRecoil;
 using EFT.InventoryLogic;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace HollywoodCam;
@@ -18,9 +19,11 @@ namespace HollywoodCam;
 ///     The neck takes back most of the chest's rotation so the head rides the chest but stays about level, and the eye
 ///     transform the camera pivot is read from is put back exactly, so the camera does not move.
 ///
-///     Applied from the Player.IkProcess prefix on VisualPass's full path (see Patches/Recoil.cs): after the hands object
-///     has been placed at the ribcage position for this frame (MouseLook) and the body's upper arms pinned to the hands rig
-///     (PlayerBones.SetShoulders), and before the arm IK re-solves the hands onto the weapon. The hands object is not
+///     Applied where VisualPass's full path queues the arm IK (see Patches/Recoil.cs): after the hands object has been
+///     placed at the ribcage position for this frame (MouseLook) and the body's upper arms pinned to the hands rig
+///     (PlayerBones.SetShoulders), and before the arm IK re-solves the hands onto the weapon from the bones as they are at
+///     the end of the player's LateUpdate. The full body IK, solved right before the arms, only adds to local positions,
+///     and only rotations are written and put back here (the eye's position aside). The hands object is not
 ///     parented to the body and nothing later in the frame places anything from these bones, so the weapon, its fireport
 ///     and the aim do not move even though the ribcage does. The mod's own aim solve reads the ribcage in Update, which
 ///     can run before the restore; it gets the position from before this pose instead (TryGetRibcageBeforePose).
@@ -31,8 +34,8 @@ namespace HollywoodCam;
 /// </summary>
 public class ShoulderRecoilPoser
 {
-    // Effective back recoil of an unmodded assault rifle (SPT item database RecoilForceBack: M4A1 342, AK-74M 318,
-    // AKM 378, assault rifle median 344): kick 1
+    // Effective back recoil of an unmodded M4A1 (SPT item database RecoilForceBack: M4A1 342, AK-74M 241, AKM 298,
+    // assault rifle median 298): kick 1
     public const float ReferenceBack = 340f;
     // No stock in the shoulder (pistols, folded stocks): the kick goes into the arms, which the game already shows.
     // Glock 17 at 260 lands about 1.5 cm.
@@ -67,7 +70,7 @@ public class ShoulderRecoilPoser
 
     // A hand may reach at most this share of its arm after the push, so it does not come off the gun
     public const float ReachMargin = 0.98f;
-    // Below this the game moves the weapon to the right palm after the IK (Player.VisualPass's Kinematics call), so
+    // Below this the game moves the weapon to the right palm after the IK (the Kinematics call behind the arm IK), so
     // moving the arm would move the gun
     public const float RightHandIkMin = 0.999f;
 
@@ -109,6 +112,19 @@ public class ShoulderRecoilPoser
     private bool _preserveEye;
     private readonly Transform[] _forearms = new Transform[2];
     private readonly Transform[] _palms = new Transform[2];
+
+    // The game objects read every applied frame, and the last shot's. Read from the game each time; kept only so their
+    // wrappers are not made again on every read.
+    private readonly Transform[] _markers = new Transform[2];
+    private Player.AbstractHandsController _handsController;
+    private GameObject _handsObject;
+    private Transform _handsTransform;
+    private BifacialTransform _fireport;
+    private Transform _fireportOriginal;
+    private ShotEffector _shotEffector;
+    private IWeapon _shotWeapon;
+    private WeaponTemplate _shotTemplate;
+    private string _shotWeaponClass;
 
     // The pose put back by Restore
     private bool _restorePending;
@@ -226,10 +242,10 @@ public class ShoulderRecoilPoser
         if (!(Mathf.Clamp(strengthSetting, 0f, MaxStrength) > 0f))
             return;
 
-        var shotEffector = pwa.Shootingg;
-        var weapon = shotEffector?._weapon;
+        _shotEffector = pwa.Shootingg;
+        var weapon = _shotWeapon = _shotEffector?._weapon;
 
-        if (TryGetShotBack(shotEffector, out var back))
+        if (TryGetShotBack(_shotEffector, out var back))
         {
             LastSource = "shot";
         }
@@ -252,12 +268,12 @@ public class ShoulderRecoilPoser
     }
 
     /// <summary>
-    ///     Once per frame, from the Player.IkProcess prefix. fadeReason non-null eases the push out; scale is its target
+    ///     Once per frame, when the arm IK is queued. fadeReason non-null eases the push out; scale is its target
     ///     weight otherwise (prone, crouch). rightHandWeight is the game's right arm IK weight for this frame; markers are
     ///     the hand IK markers on the weapon (left, right), for the reach limit. recordDebug fills the debug UI properties,
     ///     which cost extra bone reads; the pose is the same either way.
     /// </summary>
-    public void Apply(Player player, float rightHandWeight, Transform[] markers, string fadeReason, float scale, float strengthSetting, bool recordDebug)
+    public void Apply(Player player, float rightHandWeight, Il2CppReferenceArray<Transform> markers, string fadeReason, float scale, float strengthSetting, bool recordDebug)
     {
         var frame = Time.frameCount;
         if (frame == _lastStepFrame)
@@ -294,8 +310,10 @@ public class ShoulderRecoilPoser
         }
 
         // The whole design rests on the weapon not hanging off the bones that are moved
-        var handsObject = player.HandsController?.ControllerGameObject;
-        if (handsObject != null && handsObject.transform.IsChildOf(_chain[0]))
+        _handsController = player.HandsController;
+        _handsObject = _handsController?.ControllerGameObject;
+        _handsTransform = _handsObject != null ? _handsObject.transform : null;
+        if (_handsTransform != null && _handsTransform.IsChildOf(_chain[0]))
         {
             Hold("Weapon under spine");
             return;
@@ -357,6 +375,9 @@ public class ShoulderRecoilPoser
         if (!clavicleOn)
             claviclePush = Vector3.zero;
 
+        for (var i = 0; i < 2; i++)
+            _markers[i] = markers != null && markers.Length > i ? markers[i] : null;
+
         // Reach: the twist and clavicle first (the twist gives the support arm slack), then as much rock as is left
         var restReach = 1f;
         var rockReach = 1f;
@@ -370,13 +391,13 @@ public class ShoulderRecoilPoser
 
         for (var i = 0; i < 2; i++)
         {
-            if (TryGetReach(i, markers, out var toTarget, out var reachSqr))
+            if (TryGetReach(i, out var toTarget, out var reachSqr))
                 restReach = Mathf.Min(restReach, MaxScale(toTarget, _restMoves[i], reachSqr));
         }
 
         for (var i = 0; i < 2; i++)
         {
-            if (TryGetReach(i, markers, out var toTarget, out var reachSqr))
+            if (TryGetReach(i, out var toTarget, out var reachSqr))
                 rockReach = Mathf.Min(rockReach, MaxScale(toTarget - _restMoves[i] * restReach, _rockMoves[i], reachSqr));
         }
 
@@ -679,12 +700,12 @@ public class ShoulderRecoilPoser
     ///     The shoulder-to-marker vector for an arm and the squared distance its hand may reach: ReachMargin of the arm's
     ///     length, or the current distance if the arm is already past that. False when it cannot be measured.
     /// </summary>
-    private bool TryGetReach(int index, Transform[] markers, out Vector3 toTarget, out float reachSqr)
+    private bool TryGetReach(int index, out Vector3 toTarget, out float reachSqr)
     {
         toTarget = default;
         reachSqr = 0f;
 
-        if (markers == null || markers.Length <= index || markers[index] == null || _forearms[index] == null || _palms[index] == null)
+        if (_markers[index] == null || _forearms[index] == null || _palms[index] == null)
             return false;
 
         // Measured through the forearm bone, which may sit part way down the forearm (a twist bone) and then reads short
@@ -693,7 +714,7 @@ public class ShoulderRecoilPoser
         var elbow = _forearms[index].position;
         var armLength = Mathf.Max((elbow - shoulder).magnitude + (_palms[index].position - elbow).magnitude, MinArmLength);
 
-        toTarget = markers[index].position - shoulder;
+        toTarget = _markers[index].position - shoulder;
         reachSqr = Mathf.Max(ReachMargin * ReachMargin * armLength * armLength, toTarget.sqrMagnitude);
         return true;
     }
@@ -721,9 +742,12 @@ public class ShoulderRecoilPoser
         return Mathf.Clamp01((along + Mathf.Sqrt(discriminant)) / displacementSqr);
     }
 
-    private static Vector3 GetWeaponDirection(Player player)
+    private Vector3 GetWeaponDirection(Player player)
     {
-        if (player.HandsController is Player.FirearmController firearmController && firearmController.CurrentFireport?.Original != null)
+        var firearmController = _handsController as Player.FirearmController;
+        _fireport = firearmController?.CurrentFireport;
+        _fireportOriginal = _fireport?.Original;
+        if (_fireportOriginal != null)
         {
             var direction = firearmController.WeaponDirection;
             if (direction.sqrMagnitude > 1e-6f && IsFinite(direction.x) && IsFinite(direction.y) && IsFinite(direction.z))
@@ -754,12 +778,17 @@ public class ShoulderRecoilPoser
         return IsFinite(back) && back >= MinTrustedBack && back <= MaxTrustedBack;
     }
 
-    private static float GetClassFactor(IWeapon weapon)
+    private float GetClassFactor(IWeapon weapon)
     {
         var template = weapon?.WeaponTemplate;
-        var weaponClass = template != null ? template.weapClass : null;
+        // A template's class never changes, and reading it copies the string
+        if (template != _shotTemplate)
+        {
+            _shotTemplate = template;
+            _shotWeaponClass = template != null ? template.weapClass : null;
+        }
 
-        switch (weaponClass)
+        switch (_shotWeaponClass)
         {
             case "pistol":
                 return PistolFactor;
@@ -817,7 +846,7 @@ public class ShoulderRecoilPoser
         var handsObject = player.HandsController?.ControllerGameObject;
         text.Append(" | hands object: ").Append(handsObject != null ? Chain(handsObject.transform) : "-");
 
-        Plugin.Log.LogInfo(text.ToString());
+        Plugin.LogSource.LogInfo(text.ToString());
     }
 
     private static string Chain(Transform transform)

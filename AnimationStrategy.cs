@@ -1,5 +1,7 @@
 ﻿using EFT;
 using EFT.Animations;
+using EFT.NextObservedPlayer;
+using SPTushonka.GameClasses;
 
 namespace HollywoodCam;
 
@@ -9,8 +11,14 @@ namespace HollywoodCam;
 ///     1. ApplyTransformations uses ApplyComplexRotation (as FirstPersonStrategy does, ThirdPersonStrategy uses ApplySimpleRotation),
 ///        which is what gives the gun recoil and sway, but skips AvoidObstacles so walls do not push the gun away.
 ///     2. ApplyCameraTransformations is deliberately a no-op: the mod drives the camera itself.
+///
+///     The game calls this from native code through the interface, so it has to be a class the game knows ([GameClass]) and
+///     every interface method has to be here with the game's exact signature: the interop's interface has a throwing default
+///     body for each, so a missing one still compiles. A warning in the log when the class is registered names any that the
+///     game would not find.
 /// </summary>
-public class CustomAnimStrategy : IProceduralAnimationStrategy
+[GameClass]
+public partial class CustomAnimStrategy : Il2CppSystem.Object, IProceduralAnimationStrategy
 {
     private readonly FirstPersonStrategy _wrapped = new();
 
@@ -19,7 +27,7 @@ public class CustomAnimStrategy : IProceduralAnimationStrategy
         _wrapped.ProcessEffectors(pwa, deltaTime, nFixedFrames);
     }
 
-    public void ApplyTransformations(ProceduralWeaponAnimation pwa, float dt)
+    public void ApplyTransformations(ProceduralWeaponAnimation pwa, float dt, bool overrideWeaponTransformParameters)
     {
         pwa.ZeroAdjustments();
         pwa.UpdateAimWeight(dt);
@@ -27,6 +35,7 @@ public class CustomAnimStrategy : IProceduralAnimationStrategy
         pwa.ApplyPosition();
         // NB: This line enables the proper recoil response. In the regular third person strategy, BSG uses ApplySimpleRotation
         pwa.ApplyComplexRotation(dt);
+        pwa.ApplyWeaponTransformOverride(dt, overrideWeaponTransformParameters);
         pwa.ApplyTacticalReloadTransformations();
         // pwa.AvoidObstacles();
     }
@@ -52,6 +61,17 @@ public class CustomAnimStrategy : IProceduralAnimationStrategy
     }
 
     public void ResetFovAdjustments(ProceduralWeaponAnimation proceduralWeaponAnimation, Player player)
+    {
+        _wrapped.ResetFovAdjustments(proceduralWeaponAnimation, player);
+    }
+
+    // The game's own type for other players in online raids. Never the local player, delegated for completeness.
+    public void ApplyFovAdjustments(ProceduralWeaponAnimation pwa, ObservedPlayerView player)
+    {
+        _wrapped.ApplyFovAdjustments(pwa, player);
+    }
+
+    public void ResetFovAdjustments(ProceduralWeaponAnimation proceduralWeaponAnimation, ObservedPlayerView player)
     {
         _wrapped.ResetFovAdjustments(proceduralWeaponAnimation, player);
     }
