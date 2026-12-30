@@ -48,7 +48,7 @@ public enum AdsModeEnum
 [SuppressMessage("ReSharper", "MemberCanBePrivate.Global")]
 public class Plugin : BasePlugin
 {
-    public const string HollywoodCamVersion = "1.5.0";
+    public const string HollywoodCamVersion = "1.4.0";
 
     internal static ManualLogSource LogSource;
 
